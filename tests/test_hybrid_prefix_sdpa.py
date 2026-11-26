@@ -144,8 +144,14 @@ def _run_prefill(layer, md, kv, nt, monkeypatch, sdpa_calls=None, rel_calls=None
     return q, k_seq, v_seq, out, lse
 
 
-def test_merge_lse_matches_two_partial_reference():
-    """`_merge_lse` merges (o, lse) partials like a single softmax pass."""
+@pytest.mark.parametrize("fuse_out", [False, True])
+def test_merge_lse_matches_two_partial_reference(fuse_out, monkeypatch):
+    """`_merge_lse` on CPU keeps the stock path even if fusion is requested."""
+
+    def unexpected(*args):
+        pytest.fail("fused prefix merge launched on CPU")
+
+    monkeypatch.setattr(attention, "merge_prefix_out_", unexpected)
     torch.manual_seed(3)
     nt, n0, n1 = 8, 48, 32
     q = torch.randn(nt, H, D)
@@ -164,7 +170,7 @@ def test_merge_lse_matches_two_partial_reference():
     lse = torch.zeros(H, nt)
     out[:nt] = o0
     lse[:, :nt] = l0
-    attention._merge_lse(out, lse, o1, l1, nt)
+    attention._merge_lse(out, lse, o1, l1, nt, fuse_out=fuse_out)
 
     ref = torch.logsumexp(scores, dim=-1)
     ref_o = torch.einsum("htk,hkd->thd", torch.softmax(scores, dim=-1), vb)
@@ -411,23 +417,118 @@ def test_xpu_hybrid_prefix_sdpa_page_boundary(monkeypatch, offset):
 
     monkeypatch.setattr(attention, "_sdpa_flash", record_flash)
 
-    def run(enabled):
-        monkeypatch.setattr(attention, "_HYBRID_PREFIX_SDPA", enabled)
-        out = torch.full_like(q, torch.nan, dtype=torch.float32)
-        lse = torch.full((H, nt), torch.nan, device=dev)
+    calls_fused = []
+    blend = attention.merge_prefix_out_
+
+    def record_blend(*args):
+        calls_fused.append(args[0].shape[0])
+        blend(*args)
+
+    monkeypatch.setattr(attention, "merge_prefix_out_", record_blend)
+
+    def run(hybrid, fused=False):
+        calls.clear()
+        monkeypatch.setattr(attention, "_HYBRID_PREFIX_SDPA", hybrid)
+        monkeypatch.setattr(attention, "_FUSED_PREFIX_MERGE", fused)
+        out = torch.full((nt + 7, H, D), torch.nan, device=dev, dtype=torch.float32)
+        lse = torch.full((H, nt + 7), torch.nan, device=dev, dtype=torch.float32)
         layer._prefill_attention(md, kv, q, rel, out, lse, 0)
         return out.cpu(), lse.cpu()
 
     ref_out, ref_lse = run(False)
     assert not calls
     out, lse = run(True)
-    assert calls == ([window] if offset < 0 else [window, PAGE])
+    expected_windows = [window] if offset < 0 else [window, PAGE]
+    assert calls == expected_windows
+    assert not calls_fused
     torch.testing.assert_close(lse, ref_lse, atol=2e-3, rtol=1e-5)
     torch.testing.assert_close(out, ref_out, atol=3e-4, rtol=1e-2)
 
+    fused_out, fused_lse = run(True, fused=True)
+    assert calls == expected_windows
+    assert calls_fused == ([] if offset < 0 else [nt])  # Not the biased tail.
+    assert torch.equal(fused_out.view(torch.int32), out.view(torch.int32))
+    assert torch.equal(fused_lse.view(torch.int32), lse.view(torch.int32))
 
-def test_env_flag_defaults_to_off():
-    """`INK2_HYBRID_PREFIX_SDPA` is opt-in; default keeps the stock path."""
-    if os.environ.get("INK2_HYBRID_PREFIX_SDPA") == "1":
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="requires Intel XPU")
+@torch.inference_mode()
+def test_xpu_fused_prefix_merge_fp_edges():
+    """Compare output, LSE, and untouched padding as bits, not float equality."""
+    dev = torch.device("xpu", torch.xpu.current_device())
+    nt, h = 11, 3  # Non-power-of-two head count and a masked final kernel tile.
+    values = [
+        0x00000000,
+        0x80000000,  # signed zero
+        0x00000001,
+        0x807FFFFF,  # smallest positive / largest negative subnormal
+        0x00800000,
+        0x80800000,  # smallest normals
+        0x3F800001,
+        0xBF800001,  # near cancellation / rounding boundaries
+        0x7F7FFFFF,
+        0xFF7FFFFF,  # maximum magnitudes
+        0x7F800000,
+        0xFF800000,  # infinities
+        0x7FC00001,
+        0xFFC00002,
+        0x7F800003,  # distinct NaNs (including signaling)
+    ]
+    bits = torch.tensor(values, dtype=torch.int64).to(torch.int32)
+    t, head, d = torch.meshgrid(
+        torch.arange(nt + 4), torch.arange(h), torch.arange(D), indexing="ij"
+    )
+    out = bits[(t + head + d) % len(values)].view(torch.float32).to(dev)
+    other = bits[(t + 2 * head - d) % len(values)].view(torch.float32).to(dev)
+    inf, nan = float("inf"), float("nan")
+    lse_pairs = [
+        (-inf, -inf),
+        (-inf, 0),
+        (0, -inf),
+        (0, 0),
+        (0, -1.25),
+        (0, -87.5),
+        (-103.0, 0),
+        (-104.0, 0),
+        (inf, 0),
+        (inf, inf),
+        (nan, 0),
+    ]
+    lse = torch.full((h, nt + 4), -99.0, device=dev, dtype=torch.float32)
+    other_lse = lse.clone()
+    l0, l1 = torch.tensor(lse_pairs, dtype=torch.float32, device=dev).unbind(1)
+    for j in range(h):
+        lse[j, :nt], other_lse[j, :nt] = l0.roll(j), l1.roll(j)
+    ref_out, ref_lse = out.clone(), lse.clone()
+    assert attention.supports_fused_prefix_merge(out, other, nt)
+    attention._merge_lse(ref_out, ref_lse, other, other_lse, nt)
+    attention._merge_lse(out, lse, other, other_lse, nt, fuse_out=True)
+    assert torch.equal(out.view(torch.int32), ref_out.view(torch.int32))
+    assert torch.equal(lse.view(torch.int32), ref_lse.view(torch.int32))
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="requires Intel XPU")
+@torch.inference_mode()
+def test_xpu_fused_prefix_merge_does_not_contract():
+    dev = torch.device("xpu", torch.xpu.current_device())
+    out = torch.full((1, 1, D), 1 + 2**-23, device=dev, dtype=torch.float32)
+    other = -out
+    w = torch.full((1, 1), 0.5 - 2**-25, device=dev, dtype=torch.float32)
+    assert attention.supports_fused_prefix_merge(out, other, 1)
+    # Both products separately round to +/- 0.5. Fusing either product into
+    # the add preserves its residual, so the result is no longer +0.
+    attention.merge_prefix_out_(out, other, w, w)
+    assert out.view(torch.int32).count_nonzero().item() == 0
+
+
+@pytest.mark.parametrize(
+    ("env", "attr"),
+    [
+        ("INK2_HYBRID_PREFIX_SDPA", "_HYBRID_PREFIX_SDPA"),
+        ("INK2_FUSED_PREFIX_MERGE", "_FUSED_PREFIX_MERGE"),
+    ],
+)
+def test_env_flag_defaults_to_off(env, attr):
+    if os.environ.get(env) == "1":
         pytest.skip("test env has the flag enabled")
-    assert attention._HYBRID_PREFIX_SDPA is False
+    assert getattr(attention, attr) is False

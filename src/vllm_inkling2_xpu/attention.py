@@ -41,7 +41,11 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from vllm.models.inkling2.configs import Inkling2ModelConfig
 from .ops.attention import gate_sink, plan_decode_attention, rel_decode_attention
-from .ops.attention_prefill import rel_attention
+from .ops.attention_prefill import (
+    merge_prefix_out_,
+    rel_attention,
+    supports_fused_prefix_merge,
+)
 from .ops.attention_triton import MODE_OUT_LSE
 from .ops.linear import linear
 from .ops.sconv import attention_prologue, shift_rel_proj
@@ -93,6 +97,8 @@ def _fp8_prefill_scratch(
 # tail via FP32 online softmax (LSE). Default 0 keeps the stock chunked-LSE
 # Triton path for all pages.
 _HYBRID_PREFIX_SDPA = os.environ.get("INK2_HYBRID_PREFIX_SDPA", "0") == "1"
+# Change only the output blend on subsequent flash-prefix windows.
+_FUSED_PREFIX_MERGE = os.environ.get("INK2_FUSED_PREFIX_MERGE", "0") == "1"
 
 # Shared <= 16 MiB BF16 K/V window scratch for hybrid prefix SDPA, retained
 # for process lifetime: every layer of a page shape reuses one buffer so
@@ -164,6 +170,8 @@ def _merge_lse(
     o_other: torch.Tensor,
     l_other: torch.Tensor,
     nt: int,
+    *,
+    fuse_out: bool = False,
 ) -> None:
     """Merge ``(o_other, l_other)`` into ``(out, lse)`` in place (fp32 LSE)."""
     l0 = lse[:, :nt]
@@ -177,6 +185,9 @@ def _merge_lse(
     lse[:, :nt] = torch.where(
         ws == 0, torch.full_like(m, float("-inf")), m_safe + torch.log(ws_safe)
     )
+    if fuse_out and supports_fused_prefix_merge(out, o_other, nt):
+        merge_prefix_out_(out[:nt], o_other[:nt], w0 / ws_safe, w1 / ws_safe)
+        return
     out[:nt] = out[:nt] * (w0 / ws_safe).t().unsqueeze(-1) + o_other[:nt] * (
         w1 / ws_safe
     ).t().unsqueeze(-1)
@@ -834,7 +845,9 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                                 )
                             )
                             l_tmp[:, :nt].copy_(l5.reshape(self.num_heads, nt))
-                            _merge_lse(out, lse, o_tmp, l_tmp, nt)
+                            _merge_lse(
+                                out, lse, o_tmp, l_tmp, nt, fuse_out=_FUSED_PREFIX_MERGE
+                            )
                     p_lo = sdpa_end
                     while p_lo < end_page:
                         p_hi = min(p_lo + max_pages, end_page)

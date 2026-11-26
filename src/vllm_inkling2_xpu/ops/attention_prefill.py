@@ -10,6 +10,78 @@ from . import attention_triton
 
 
 @triton.jit
+def _merge_prefix_out_kernel(
+    Out,
+    Other,
+    W0,
+    W1,
+    rows,
+    w0_h,
+    w0_t,
+    w1_h,
+    w1_t,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+):
+    # One row is (token, head). Output buffers are token-major; the two
+    # fp32 weights are head-major. Each lane updates its own output element.
+    r = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    t, h = r // H, r % H
+    live = r < rows
+    a = tl.load(W0 + h * w0_h + t * w0_t, live, other=0)
+    b = tl.load(W1 + h * w1_h + t * w1_t, live, other=0)
+    i = r[:, None] * D + tl.arange(0, D)[None, :]
+    x = tl.load(Out + i, live[:, None], other=0)
+    y = tl.load(Other + i, live[:, None], other=0)
+    ax = x * a[:, None]
+    by = y * b[:, None]
+    tl.store(Out + i, ax + by, live[:, None])
+
+
+def supports_fused_prefix_merge(
+    out: torch.Tensor, other: torch.Tensor, nt: int
+) -> bool:
+    # Triton Intel fast-math can override enable_fp_fusion=False.
+    intel = getattr(getattr(triton, "knobs", None), "intel", None)
+    return (
+        out.device.type == "xpu"
+        and out.device == other.device
+        and out.dtype == other.dtype == torch.float32
+        and out.ndim == 3
+        and out.shape == other.shape
+        and 0 < nt <= out.shape[0]
+        and out.shape[2] == 128
+        and out.is_contiguous()
+        and other.is_contiguous()
+        and getattr(intel, "fast_math", None) is False
+    )
+
+
+def merge_prefix_out_(
+    out: torch.Tensor, other: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+) -> None:
+    """Blend disjoint FP32 prefix partials in place, using ATen-computed weights."""
+    nt, h, d = out.shape
+    rows, block_rows = nt * h, 8
+    _merge_prefix_out_kernel[(triton.cdiv(rows, block_rows),)](
+        out,
+        other,
+        w0,
+        w1,
+        rows,
+        *w0.stride(),
+        *w1.stride(),
+        h,
+        d,
+        block_rows,
+        # Match ATen's separately rounded FP32 products followed by FP32 add.
+        enable_fp_fusion=False,
+        num_warps=4,
+    )
+
+
+@triton.jit
 def _rel_attention(
     Q,
     KV,
