@@ -368,6 +368,39 @@ def test_window_gather_and_merge_use_reserved_scratch(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.xpu.is_available(), reason="requires Intel XPU")
+@pytest.mark.parametrize("page,cnt,padded", [(64, 3, False), (16, 129, True)])
+@torch.inference_mode()
+def test_xpu_fused_prefix_gather_fp8_bits(page, cnt, padded):
+    """Exercise all E4M3FN codes and keep the inactive scratch suffix intact."""
+    dev = torch.device("xpu", torch.xpu.current_device())
+    rng = torch.Generator().manual_seed(791 + page)
+    nphys = cnt + 29
+    step, width = (2, 2 * D + 16) if padded else (1, 2 * D)
+    raw = torch.randint(
+        256, (step * nphys, KVH, page, width), generator=rng, dtype=torch.uint8
+    )
+    raw[0, 0, 0, : 2 * D] = torch.arange(256, dtype=torch.uint8)
+    kv = raw.to(dev)[::step, :, :, : 2 * D].view(torch.float8_e4m3fn)
+    p_lo = torch.randint(1, 30, (), generator=rng).item()
+    table = torch.full((2 * (p_lo + cnt + 1),), -1, dtype=torch.int32)
+    table[2 * p_lo : 2 * (p_lo + cnt) : 2] = (
+        1 + torch.randperm(nphys - 1, dtype=torch.int32, generator=rng)[:cnt]
+    )
+    table[2 * (p_lo + cnt - 1)] = 0  # select the page with all FP8 codes
+    pages = table.to(dev)[2 * p_lo : 2 * (p_lo + cnt) : 2]
+
+    ref = torch.full(
+        (2, KVH, (cnt + 2) * page, D), -123, dtype=torch.bfloat16, device=dev
+    )
+    got = torch.full_like(ref, -123)
+    attention.gather_prefix_kv_torch(kv, pages, ref[0], ref[1])
+    attention.gather_prefix_kv_xpu(kv, pages, got)
+    # Compare raw bits including NaN payloads and signed zero. The extra
+    # pages in the destination detect writes beyond the active segment end.
+    assert torch.equal(got.view(torch.int16).cpu(), ref.view(torch.int16).cpu())
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="requires Intel XPU")
 @pytest.mark.parametrize("offset", [-1, 1])
 @torch.inference_mode()
 def test_xpu_hybrid_prefix_sdpa_page_boundary(monkeypatch, offset):
@@ -402,32 +435,59 @@ def test_xpu_hybrid_prefix_sdpa_page_boundary(monkeypatch, offset):
     monkeypatch.setattr(attention, "_FP8_PREFILL_SCRATCH", {})
     monkeypatch.setattr(attention, "_FP8_PREFILL_SCRATCH_MAX_BYTES", 16 << 20)
     monkeypatch.setattr(attention, "_SDPA_PREFILL_SCRATCH", {})
-    calls = []
+    calls, gathers = [], []
     flash = attention._sdpa_flash
+    fused_gather = attention.gather_prefix_kv_xpu
+
+    def record_gather(cache, ids, scratch):
+        gathers.append(ids.numel())
+        return fused_gather(cache, ids, scratch)
 
     def record_flash(query, key, value, scale):
-        calls.append(key.shape[2])
-        return flash(query, key, value, scale)
+        out, lse = flash(query, key, value, scale)
+        calls.append(
+            tuple(
+                (t.shape, t.stride(), t.contiguous().view(torch.uint8).cpu())
+                for t in (query, key, value, out, lse)
+            )
+        )
+        return out, lse
 
+    monkeypatch.setattr(attention, "gather_prefix_kv_xpu", record_gather)
     monkeypatch.setattr(attention, "_sdpa_flash", record_flash)
 
-    def run(enabled):
-        monkeypatch.setattr(attention, "_HYBRID_PREFIX_SDPA", enabled)
+    def run(hybrid, fused):
+        monkeypatch.setattr(attention, "_HYBRID_PREFIX_SDPA", hybrid)
+        monkeypatch.setattr(attention, "_FUSED_PREFIX_KV_GATHER", fused)
         out = torch.full_like(q, torch.nan, dtype=torch.float32)
         lse = torch.full((H, nt), torch.nan, device=dev)
         layer._prefill_attention(md, kv, q, rel, out, lse, 0)
         return out.cpu(), lse.cpu()
 
-    ref_out, ref_lse = run(False)
-    assert not calls
-    out, lse = run(True)
-    assert calls == ([window] if offset < 0 else [window, PAGE])
-    torch.testing.assert_close(lse, ref_lse, atol=2e-3, rtol=1e-5)
-    torch.testing.assert_close(out, ref_out, atol=3e-4, rtol=1e-2)
+    stock_out, stock_lse = run(False, True)
+    assert not calls and not gathers
+    ref_out, ref_lse = run(True, False)
+    expected_windows = [window] if offset < 0 else [window, PAGE]
+    assert [call[1][0][2] for call in calls] == expected_windows
+    assert not gathers
+    torch.testing.assert_close(ref_lse, stock_lse, atol=2e-3, rtol=1e-5)
+    torch.testing.assert_close(ref_out, stock_out, atol=3e-4, rtol=1e-2)
+
+    ref_calls = calls.copy()
+    calls.clear()
+    out, lse = run(True, True)
+    assert gathers == [tok // PAGE for tok in expected_windows]
+    assert len(calls) == len(ref_calls)
+    for got_call, ref_call in zip(calls, ref_calls):
+        for got, ref in zip(got_call, ref_call):
+            assert got[:2] == ref[:2]  # identical SDPA input and output layouts
+            assert torch.equal(got[2], ref[2])
+    assert torch.equal(out.view(torch.int32), ref_out.view(torch.int32))
+    assert torch.equal(lse.view(torch.int32), ref_lse.view(torch.int32))
 
 
-def test_env_flag_defaults_to_off():
-    """`INK2_HYBRID_PREFIX_SDPA` is opt-in; default keeps the stock path."""
-    if os.environ.get("INK2_HYBRID_PREFIX_SDPA") == "1":
+@pytest.mark.parametrize("flag", ["HYBRID_PREFIX_SDPA", "FUSED_PREFIX_KV_GATHER"])
+def test_env_flag_defaults_to_off(flag):
+    if os.environ.get(f"INK2_{flag}") == "1":
         pytest.skip("test env has the flag enabled")
-    assert attention._HYBRID_PREFIX_SDPA is False
+    assert getattr(attention, f"_{flag}") is False

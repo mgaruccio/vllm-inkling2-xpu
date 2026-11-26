@@ -44,6 +44,7 @@ from .ops.attention import gate_sink, plan_decode_attention, rel_decode_attentio
 from .ops.attention_prefill import rel_attention
 from .ops.attention_triton import MODE_OUT_LSE
 from .ops.linear import linear
+from .ops.prefix_kv import gather_prefix_kv_torch, gather_prefix_kv_xpu
 from .ops.sconv import attention_prologue, shift_rel_proj
 from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
 
@@ -93,6 +94,8 @@ def _fp8_prefill_scratch(
 # tail via FP32 online softmax (LSE). Default 0 keeps the stock chunked-LSE
 # Triton path for all pages.
 _HYBRID_PREFIX_SDPA = os.environ.get("INK2_HYBRID_PREFIX_SDPA", "0") == "1"
+# Replace only the FP8 gather/conversion feeding the existing XPU SDPA windows.
+_FUSED_PREFIX_KV_GATHER = os.environ.get("INK2_FUSED_PREFIX_KV_GATHER", "0") == "1"
 
 # Shared <= 16 MiB BF16 K/V window scratch for hybrid prefix SDPA, retained
 # for process lifetime: every layer of a page shape reuses one buffer so
@@ -790,6 +793,14 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                     group = self.num_heads // kv_h
                     sk, sv = sdpa_buf[0], sdpa_buf[1]
                     win_pages = sdpa_buf.shape[2] // page
+                    fused_gather = (
+                        _FUSED_PREFIX_KV_GATHER
+                        and q.device.type == "xpu"
+                        and self.head_dim == 128  # Inkling Mini geometry
+                        and kv_fp8.shape[-1] == 2 * self.head_dim
+                        and kv_fp8.stride(-1) == 1
+                        and block_table.dtype in (torch.int32, torch.int64)
+                    )
                     # Batch = one KV head, heads = its query-head group.
                     q5 = q[:nt].permute(1, 0, 2).view(kv_h, group, nt, self.head_dim)
                     o_tmp = l_tmp = None
@@ -797,19 +808,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                     for p_lo in range(0, sdpa_end, win_pages):
                         p_hi = min(p_lo + win_pages, sdpa_end)
                         cnt = p_hi - p_lo
-                        active = block_table[0, p_lo:p_hi].to(torch.int64)
-                        for s in range(0, cnt, 128):
-                            e = min(s + 128, cnt)
-                            sel = kv_fp8.index_select(0, active[s:e])
-                            lo_tok = s * page
-                            hi_tok = lo_tok + (e - s) * page
-                            kv_shape = (kv_h, e - s, page, self.head_dim)
-                            sk[:, lo_tok:hi_tok].view(kv_shape).copy_(
-                                sel[..., : self.head_dim].transpose(0, 1)
-                            )
-                            sv[:, lo_tok:hi_tok].view(kv_shape).copy_(
-                                sel[..., self.head_dim :].transpose(0, 1)
-                            )
+                        pages = block_table[0, p_lo:p_hi]
+                        if fused_gather:
+                            gather_prefix_kv_xpu(kv_fp8, pages, sdpa_buf)
+                        else:
+                            gather_prefix_kv_torch(kv_fp8, pages, sk, sv)
                         o5, l5 = _sdpa_flash(
                             q5,
                             sk[:, : cnt * page].unsqueeze(1),
