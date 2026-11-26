@@ -27,17 +27,23 @@ def gather_prefix_kv_torch(
 
 
 @triton.jit
-def _e4m3fn_to_fp32(raw):
-    # Match c10::Float8_e4m3fn::operator float (including both signed zeros
-    # and NaN bits). Rebase normals; the seven nonzero subnormals are exact
-    # multiples of 2^-9. No intermediate subnormal in FP32/BF16.
+def _e4m3fn_to_bf16(raw):
+    # Match c10's finite conversion, including both signed zeros. Rebase
+    # normals; the seven nonzero subnormals are exact multiples of 2^-9.
     u = raw.to(tl.uint32)
     mag = u & 0x7F
     normal = (mag << 20) + 0x3C000000  # exponent bias 127 - 7
     small = (mag.to(tl.float32) * 0.001953125).to(tl.uint32, bitcast=True)
-    bits = tl.where(mag < 8, small, normal)
-    bits = tl.where(mag == 0x7F, 0x7FF00000, bits) | ((u & 0x80) << 24)
-    return bits.to(tl.float32, bitcast=True)
+    bits = tl.where(mag < 8, small, normal) | ((u & 0x80) << 24)
+    widened = bits.to(tl.float32, bitcast=True).to(
+        tl.bfloat16, fp_downcast_rounding="rtne"
+    )
+    # The pinned B70 PyTorch XPU copy uses SYCL's canonical BF16 NaN (0xffc1)
+    # for both E4M3FN NaNs (0x7f/0xff). A Triton cast can preserve their FP32
+    # payload/sign instead, so select the stock bits directly.
+    nan_bits = tl.full((), 0xFFC1, tl.uint16)
+    bf16_bits = tl.where(mag == 0x7F, nan_bits, widened.to(tl.uint16, bitcast=True))
+    return bf16_bits.to(tl.bfloat16, bitcast=True)
 
 
 @triton.jit
@@ -64,8 +70,7 @@ def _gather_prefix_kv_kernel(
     col = lane % (2 * D)
     src = Cache + phys * SRC_PAGE + head * SRC_HEAD
     raw = tl.load(src + tok * SRC_TOKEN + col)
-    # Use the XPU RTNE FP32->BF16 conversion after matching c10's FP32 bits.
-    values = _e4m3fn_to_fp32(raw).to(tl.bfloat16, fp_downcast_rounding="rtne")
+    values = _e4m3fn_to_bf16(raw)
     dst = head * DST_HEAD + (logical_page * PAGE + tok) * D
     tl.store(Scratch + dst + (col // D) * DST_KV + col % D, values)
 
