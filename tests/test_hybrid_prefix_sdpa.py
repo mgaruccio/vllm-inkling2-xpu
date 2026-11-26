@@ -374,18 +374,58 @@ def test_window_gather_and_merge_use_reserved_scratch(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.xpu.is_available(), reason="requires Intel XPU")
-@pytest.mark.parametrize("offset", [-1, 1])
+@pytest.mark.parametrize("page,cnt,padded", [(64, 3, False), (16, 129, True)])
 @torch.inference_mode()
-def test_xpu_hybrid_prefix_sdpa_page_boundary(monkeypatch, offset):
+def test_xpu_fused_prefix_gather_fp8_bits(page, cnt, padded):
+    """Exercise all E4M3FN codes and keep the inactive scratch suffix intact."""
+    dev = torch.device("xpu", torch.xpu.current_device())
+    rng = torch.Generator().manual_seed(791 + page)
+    nphys = cnt + 29
+    step, width = (2, 2 * D + 16) if padded else (1, 2 * D)
+    raw = torch.randint(
+        256, (step * nphys, KVH, page, width), generator=rng, dtype=torch.uint8
+    )
+    raw[0, 0, 0, : 2 * D] = torch.arange(256, dtype=torch.uint8)
+    kv = raw.to(dev)[::step, :, :, : 2 * D].view(torch.float8_e4m3fn)
+    p_lo = torch.randint(1, 30, (), generator=rng).item()
+    table = torch.full((2 * (p_lo + cnt + 1),), -1, dtype=torch.int32)
+    table[2 * p_lo : 2 * (p_lo + cnt) : 2] = (
+        1 + torch.randperm(nphys - 1, dtype=torch.int32, generator=rng)[:cnt]
+    )
+    table[2 * (p_lo + cnt - 1)] = 0  # select the page with all FP8 codes
+    pages = table.to(dev)[2 * p_lo : 2 * (p_lo + cnt) : 2]
+
+    ref = torch.full(
+        (2, KVH, (cnt + 2) * page, D), -123, dtype=torch.bfloat16, device=dev
+    )
+    got = torch.full_like(ref, -123)
+    attention.gather_prefix_kv_torch(kv, pages, ref[0], ref[1])
+    attention.gather_prefix_kv_xpu(kv, pages, got)
+    # Compare raw bits including NaN payloads and signed zero. The extra
+    # pages in the destination detect writes beyond the active segment end.
+    assert torch.equal(got.view(torch.int16).cpu(), ref.view(torch.int16).cpu())
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="requires Intel XPU")
+@pytest.mark.parametrize(
+    "offset,nt,full_windows",
+    [
+        pytest.param(-1, 129, 1, id="-1"),
+        pytest.param(1, 129, 1, id="1"),
+        pytest.param(1, 2048, 2, id="serving-chunk"),
+    ],
+)
+@torch.inference_mode()
+def test_xpu_hybrid_prefix_sdpa_page_boundary(monkeypatch, offset, nt, full_windows):
+    """Run real gather, flash, merge and biased-tail kernels under all flag pairs."""
     from test_attention import shear_rel_logits
 
     dev = torch.device("xpu", torch.xpu.current_device())
-    nt = 129
     window = min(
         attention._SDPA_WIN_MAX_TOKENS,
         attention._SDPA_PREFILL_SCRATCH_MAX_BYTES // (4 * KVH * D),
     )
-    prefix_end = window + PAGE + offset
+    prefix_end = full_windows * window + PAGE + offset
     seq_len = prefix_end + nt + REL - 1
     pages = (seq_len + PAGE - 1) // PAGE
     rng = torch.Generator().manual_seed(841)
@@ -398,7 +438,7 @@ def test_xpu_hybrid_prefix_sdpa_page_boundary(monkeypatch, offset):
     )
     q = torch.randn(nt, H, D, generator=rng).mul_(0.5).to(dev, torch.bfloat16)
     bias = torch.randn(nt, H, REL, generator=rng).mul_(0.25).to(torch.bfloat16)
-    rel = shear_rel_logits(bias, [(nt, seq_len)], 64, is_local=False).to(dev)
+    rel = shear_rel_logits(bias, [(nt, seq_len)], 128, is_local=False).to(dev)
     md = _make_md(seq_len, nt, block_table)
     md.query_start_loc = md.query_start_loc.to(dev)
     md.seq_lens = md.seq_lens.to(dev)
@@ -408,47 +448,87 @@ def test_xpu_hybrid_prefix_sdpa_page_boundary(monkeypatch, offset):
     monkeypatch.setattr(attention, "_FP8_PREFILL_SCRATCH", {})
     monkeypatch.setattr(attention, "_FP8_PREFILL_SCRATCH_MAX_BYTES", 16 << 20)
     monkeypatch.setattr(attention, "_SDPA_PREFILL_SCRATCH", {})
-    calls = []
+    dispatch, calls = [], []
     flash = attention._sdpa_flash
 
     def record_flash(query, key, value, scale):
-        calls.append(key.shape[2])
-        return flash(query, key, value, scale)
+        dispatch.append(("_sdpa_flash", key.shape[2]))
+        out, lse = flash(query, key, value, scale)
+        calls.append(
+            tuple(
+                (t.shape, t.stride(), t.contiguous().view(torch.uint8).cpu())
+                for t in (query, key, value, out, lse)
+            )
+        )
+        return out, lse
+
+    def spy(name, describe):
+        real = getattr(attention, name)
+
+        def wrapped(*args, **kwargs):
+            dispatch.append((name, describe(*args, **kwargs)))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(attention, name, wrapped)
 
     monkeypatch.setattr(attention, "_sdpa_flash", record_flash)
+    spy("gather_prefix_kv_torch", lambda cache, ids, *scratch: ids.numel())
+    spy("gather_prefix_kv_xpu", lambda cache, ids, scratch: ids.numel())
+    spy("_merge_lse", lambda *args, fuse_out=False: fuse_out)
+    spy("merge_prefix_out_", lambda out, *args: out.shape[0])
+    spy("rel_attention", lambda *a, k_lo_tok, k_hi_tok, **kw: (k_lo_tok, k_hi_tok))
 
-    calls_fused = []
-    blend = attention.merge_prefix_out_
-
-    def record_blend(*args):
-        calls_fused.append(args[0].shape[0])
-        blend(*args)
-
-    monkeypatch.setattr(attention, "merge_prefix_out_", record_blend)
-
-    def run(hybrid, fused=False):
+    def run(hybrid, *, gather, merge):
+        dispatch.clear()
         calls.clear()
         monkeypatch.setattr(attention, "_HYBRID_PREFIX_SDPA", hybrid)
-        monkeypatch.setattr(attention, "_FUSED_PREFIX_MERGE", fused)
+        monkeypatch.setattr(attention, "_FUSED_PREFIX_KV_GATHER", gather)
+        monkeypatch.setattr(attention, "_FUSED_PREFIX_MERGE", merge)
         out = torch.full((nt + 7, H, D), torch.nan, device=dev, dtype=torch.float32)
         lse = torch.full((H, nt + 7), torch.nan, device=dev, dtype=torch.float32)
         layer._prefill_attention(md, kv, q, rel, out, lse, 0)
         return out.cpu(), lse.cpu()
 
-    ref_out, ref_lse = run(False)
-    assert not calls
-    out, lse = run(True)
-    expected_windows = [window] if offset < 0 else [window, PAGE]
-    assert calls == expected_windows
-    assert not calls_fused
-    torch.testing.assert_close(lse, ref_lse, atol=2e-3, rtol=1e-5)
-    torch.testing.assert_close(out, ref_out, atol=3e-4, rtol=1e-2)
+    # The opt-ins must not affect the non-hybrid (entirely Triton) reference.
+    stock_out, stock_lse = run(False, gather=True, merge=True)
+    assert dispatch and all(
+        name == "rel_attention" or (name, arg) == ("_merge_lse", False)
+        for name, arg in dispatch
+    )
 
-    fused_out, fused_lse = run(True, fused=True)
-    assert calls == expected_windows
-    assert calls_fused == ([] if offset < 0 else [nt])  # Not the biased tail.
-    assert torch.equal(fused_out.view(torch.int32), out.view(torch.int32))
-    assert torch.equal(fused_lse.view(torch.int32), lse.view(torch.int32))
+    windows = [window] * full_windows + ([PAGE] if offset > 0 else [])
+
+    def check_dispatch(gather, merge):
+        gather_name = "gather_prefix_kv_xpu" if gather else "gather_prefix_kv_torch"
+        expected = []
+        for i, tokens in enumerate(windows):
+            expected.extend([(gather_name, tokens // PAGE), ("_sdpa_flash", tokens)])
+            if i:
+                expected.append(("_merge_lse", merge))
+                if merge:
+                    expected.append(("merge_prefix_out_", nt))
+        # The biased tail always runs Triton relative attention and stock merge.
+        expected.extend(
+            [("rel_attention", (sum(windows), pages * PAGE)), ("_merge_lse", False)]
+        )
+        assert dispatch == expected, f"gather={gather}, merge={merge}"
+
+    ref_out, ref_lse = run(True, gather=False, merge=False)
+    check_dispatch(False, False)
+    torch.testing.assert_close(ref_lse, stock_lse, atol=2e-3, rtol=1e-5)
+    torch.testing.assert_close(ref_out, stock_out, atol=3e-4, rtol=1e-2)
+    ref_calls = calls.copy()
+
+    for gather, merge in ((True, False), (False, True), (True, True)):
+        out, lse = run(True, gather=gather, merge=merge)
+        check_dispatch(gather, merge)
+        label = f"gather={gather}, merge={merge}"
+        for got_call, ref_call in zip(calls, ref_calls, strict=True):
+            for got, ref in zip(got_call, ref_call, strict=True):
+                assert got[:2] == ref[:2], label  # SDPA shape and strides
+                assert torch.equal(got[2], ref[2]), label  # SDPA input/output bits
+        assert torch.equal(out.view(torch.int32), ref_out.view(torch.int32)), label
+        assert torch.equal(lse.view(torch.int32), ref_lse.view(torch.int32)), label
 
 
 @pytest.mark.skipif(not torch.xpu.is_available(), reason="requires Intel XPU")
@@ -526,6 +606,7 @@ def test_xpu_fused_prefix_merge_does_not_contract():
     [
         ("INK2_HYBRID_PREFIX_SDPA", "_HYBRID_PREFIX_SDPA"),
         ("INK2_FUSED_PREFIX_MERGE", "_FUSED_PREFIX_MERGE"),
+        ("INK2_FUSED_PREFIX_KV_GATHER", "_FUSED_PREFIX_KV_GATHER"),
     ],
 )
 def test_env_flag_defaults_to_off(env, attr):
