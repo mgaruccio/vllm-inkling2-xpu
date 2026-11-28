@@ -107,8 +107,12 @@ _FUSED_PREFIX_KV_GATHER = os.environ.get("INK2_FUSED_PREFIX_KV_GATHER", "0") == 
 # for process lifetime: every layer of a page shape reuses one buffer so
 # the per-window gather can reuse the BF16 K/V destination.
 _SDPA_PREFILL_SCRATCH: dict[tuple[torch.device, int, int, int], torch.Tensor] = {}
-_SDPA_PREFILL_SCRATCH_MAX_BYTES = 16 * 1024 * 1024
-_SDPA_WIN_MAX_TOKENS = 8192
+_SDPA_PREFILL_SCRATCH_MAX_BYTES = (
+    int(os.environ.get("INK2_SDPA_SCRATCH_MIB", "16")) * 1024 * 1024
+)
+_SDPA_WIN_MAX_TOKENS = max(
+    8192, _SDPA_PREFILL_SCRATCH_MAX_BYTES // (2 * 8 * 128 * 2)
+)
 
 
 def _sdpa_prefill_scratch(

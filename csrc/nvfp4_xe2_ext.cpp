@@ -366,6 +366,7 @@ class RouteHistLargeName;
 class RoutePrefixLargeName;
 class RouteScatterLargeName;
 class SwiGLUInterleavedName;
+class SwiGLUInterleavedVecName;
 
 // Zero-sync GPU counting sort for MoE routes (E <= 256).
 // Outputs: counts [E], order [routes] (int32), inv_order [routes] (int32), atomic2 [2] (zeroed int32).
@@ -537,6 +538,68 @@ torch::Tensor fused_swiglu_interleaved(
   return out;
 }
 
+struct alignas(16) Bf16x8 {
+  bfloat16_t v[8];
+};
+
+torch::Tensor fused_swiglu_interleaved_vec(
+    torch::Tensor inp,
+    double gate_cap_d,
+    double up_cap_d) {
+  int64_t rows = inp.size(0);
+  int64_t inter = inp.size(1) / 2;
+  int64_t total = rows * inter;
+  if ((total & 7) != 0 ||
+      (reinterpret_cast<uintptr_t>(inp.data_ptr()) & 15) != 0) {
+    return fused_swiglu_interleaved(inp, gate_cap_d, up_cap_d);
+  }
+  auto& q = vllm::xpu::vllmGetQueue(inp.device().index());
+  torch::Tensor out = torch::empty({rows, inter}, inp.options());
+  if ((reinterpret_cast<uintptr_t>(out.data_ptr()) & 15) != 0) {
+    return fused_swiglu_interleaved(inp, gate_cap_d, up_cap_d);
+  }
+  const Bf16x8* in_vec = reinterpret_cast<const Bf16x8*>(inp.data_ptr());
+  Bf16x8* out_vec = reinterpret_cast<Bf16x8*>(out.data_ptr());
+  float gate_cap = static_cast<float>(gate_cap_d);
+  float up_cap = static_cast<float>(up_cap_d);
+  int64_t nvec = total >> 3;
+  int wg = 256;
+  int64_t ng = (nvec + wg - 1) / wg;
+
+  q.submit([&](sycl::handler& cgh) {
+    cgh.parallel_for<SwiGLUInterleavedVecName>(
+        sycl::nd_range<1>(ng * wg, wg),
+        [=](sycl::nd_item<1> it) {
+          int64_t vid = it.get_global_id(0);
+          if (vid < nvec) {
+            Bf16x8 a = in_vec[2 * vid];
+            Bf16x8 b = in_vec[2 * vid + 1];
+            Bf16x8 r;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              float g = static_cast<float>(a.v[2 * k]);
+              float u = static_cast<float>(a.v[2 * k + 1]);
+              float sg = (gate_cap > 0.0f) ? (gate_cap * sycl::tanh(g / gate_cap)) : g;
+              float su = (up_cap > 0.0f) ? (up_cap * sycl::tanh(u / up_cap)) : u;
+              float sig = 1.0f / (1.0f + sycl::exp(-g));
+              r.v[k] = static_cast<bfloat16_t>((sg * sig) * su);
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              float g = static_cast<float>(b.v[2 * k]);
+              float u = static_cast<float>(b.v[2 * k + 1]);
+              float sg = (gate_cap > 0.0f) ? (gate_cap * sycl::tanh(g / gate_cap)) : g;
+              float su = (up_cap > 0.0f) ? (up_cap * sycl::tanh(u / up_cap)) : u;
+              float sig = 1.0f / (1.0f + sycl::exp(-g));
+              r.v[4 + k] = static_cast<bfloat16_t>((sg * sig) * su);
+            }
+            out_vec[vid] = r;
+          }
+        });
+  });
+  return out;
+}
+
 }  // namespace InklingNVFP4
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -550,4 +613,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Zero-sync GPU counting sort for MoE routes (returns counts, order, inv_order, atomic2)");
   m.def("fused_swiglu_interleaved", &InklingNVFP4::fused_swiglu_interleaved,
         "Fused SYCL softcapped SwiGLU for interleaved gate/up pairs");
+  m.def("fused_swiglu_interleaved_vec", &InklingNVFP4::fused_swiglu_interleaved_vec,
+        "Vectorized 8-pair/item SYCL softcapped SwiGLU for interleaved gate/up pairs");
 }

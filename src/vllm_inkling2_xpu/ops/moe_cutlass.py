@@ -3,11 +3,16 @@
 # commit f10f6674499e6fdbee0a75b5624cd0cfe8041ce6); see THIRD_PARTY_NOTICES.md. Unmodified below.
 """CUTLASS Xe2 grouped-GEMM MoE path for native NVFP4 and MXFP8 experts on Intel XPU."""
 
+import os
+
 import torch
 from vllm.triton_utils import tl, triton
 from vllm_xpu_kernels import fused_moe_interface as fmi
 
 from . import _inkling_nvfp4_xe2 as nvfp4_ext
+
+_PREFILL_SYCL_SORT = os.environ.get("INK2_PREFILL_SYCL_SORT", "0") == "1"
+_VEC_SWIGLU = os.environ.get("INK2_VEC_SWIGLU", "0") == "1"
 
 
 @triton.jit
@@ -80,9 +85,9 @@ def cutlass_experts(
         return torch.empty_like(x)
     routes, topk = ids.numel(), ids.shape[1]
 
-    if routes <= 256:
+    if routes <= 256 or _PREFILL_SYCL_SORT:
         counts, order, inv_order, atomic2 = nvfp4_ext.moe_route_sort(
-            ids.contiguous(), is_padding, num_experts
+            ids.to(torch.int32).contiguous(), is_padding, num_experts
         )
         atm0, atm1 = atomic2[0:1], atomic2[1:2]
     else:
@@ -118,7 +123,10 @@ def cutlass_experts(
             sorted_x, w13_w, w13_s, None, gate_up, counts, n13, hidden, num_experts
         )
 
-    act = nvfp4_ext.fused_swiglu_interleaved(gate_up, gate_cap, up_cap)
+    if _VEC_SWIGLU and routes >= 1024:
+        act = nvfp4_ext.fused_swiglu_interleaved_vec(gate_up, gate_cap, up_cap)
+    else:
+        act = nvfp4_ext.fused_swiglu_interleaved(gate_up, gate_cap, up_cap)
 
     down_sorted = x.new_empty((routes, hidden))
     if nvfp4:
