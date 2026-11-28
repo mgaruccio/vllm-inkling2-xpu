@@ -65,6 +65,57 @@ def rms_norm(
 
 
 @triton.jit
+def _fused_add_rms_norm_kernel(
+    X,
+    RES,
+    W,
+    stride_x,
+    stride_r,
+    N: tl.constexpr,
+    eps,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < N
+    x = tl.load(X + row * stride_x + cols, mask, other=0).to(tl.float32)
+    r = tl.load(RES + row * stride_r + cols, mask, other=0).to(tl.float32)
+    y = x + r
+    tl.store(RES + row * stride_r + cols, y.to(RES.dtype.element_ty), mask)
+    rstd = rsqrt(tl.div_rn(tl.sum(y * y), N) + eps)
+    y = y * rstd * tl.load(W + cols, mask, other=0).to(tl.float32)
+    tl.store(X + row * stride_x + cols, y.to(X.dtype.element_ty), mask)
+
+
+def fused_add_rms_norm_(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """In-place residual add + FP32 RMSNorm matching `_RMSNorm.forward(x, residual)`."""
+    n = x.shape[-1]
+    assert x.stride(-1) == 1 and residual.stride(-1) == 1
+    x2d = x if x.dim() == 2 else x.reshape(-1, n)
+    r2d = residual if residual.dim() == 2 else residual.reshape(-1, n)
+    if x2d.shape[0]:
+        block = triton.next_power_of_2(n)
+        num_warps = 4 if 512 < n <= 1024 else min(max(block // 512, 1), 16)
+        _fused_add_rms_norm_kernel[(x2d.shape[0],)](
+            x2d,
+            r2d,
+            weight,
+            x2d.stride(0),
+            r2d.stride(0),
+            n,
+            eps,
+            BLOCK=block,
+            num_warps=num_warps,
+        )
+    return x
+
+
+@triton.jit
 def _l2_clip(X, Scale, heads, cols, mask, threshold, eps, tau, HAS_TAU):
     x = tl.load(X + heads * cols.shape[1] + cols, mask, other=0).to(tl.float32)
     x = x * tl.load(Scale + heads * cols.shape[1] + cols, mask, other=0).to(tl.float32)

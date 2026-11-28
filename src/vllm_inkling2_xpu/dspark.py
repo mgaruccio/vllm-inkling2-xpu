@@ -7,6 +7,7 @@ plus mask block, then a recurrent Markov head produces the draft logits.
 """
 
 from collections.abc import Iterable
+import os
 from typing import cast
 
 import torch
@@ -14,6 +15,7 @@ from torch import nn
 
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -34,6 +36,7 @@ from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.models.inkling2.configs import Inkling2DSparkConfig
 from vllm.models.inkling2.speculator_config import Inkling2DSparkSpeculatorConfig
 from .ops.attention import block_decode_attention, plan_decode_attention
+from .ops.draft_quant import QuantizedDraftWeight
 from .ops.dspark import (
     add_softcap,
     markov_gate,
@@ -43,6 +46,13 @@ from .ops.dspark import (
     silu_and_mul,
 )
 from .ops.linear import linear
+from .ops.norm import fused_add_rms_norm_, rms_norm
+
+logger = init_logger(__name__)
+
+_DRAFT_QUANT = os.environ.get("INK2_DRAFT_QUANT", "").strip().lower()
+_DRAFT_FUSED_NORM = os.environ.get("INK2_DRAFT_FUSED_NORM", "0") == "1"
+_DRAFT_FOLD_GEMV = os.environ.get("INK2_DRAFT_FOLD_GEMV", "1") == "1"
 
 
 class _RMSNorm(nn.Module):
@@ -55,6 +65,10 @@ class _RMSNorm(nn.Module):
         self, x: torch.Tensor, residual: torch.Tensor | None = None
     ) -> torch.Tensor:
         """Normalize in FP32, updating both inputs in place if residual is set."""
+        if _DRAFT_FUSED_NORM and x.is_xpu:
+            if residual is None:
+                return rms_norm(x, self.weight, self.eps)
+            return fused_add_rms_norm_(x, residual, self.weight, self.eps)
         y = x.float()
         if residual is not None:
             y = y + residual.float()
@@ -125,6 +139,9 @@ class Inkling2DraftSelfAttention(nn.Module):
             torch.arange(max_num_seqs + 1, dtype=torch.int32) * self.block,
             persistent=False,
         )
+        self._q_qkv: QuantizedDraftWeight | None = None
+        self._q_kv_ctx: QuantizedDraftWeight | None = None
+        self._q_o: QuantizedDraftWeight | None = None
 
     def _metadata(self) -> FlashAttentionMetadata | None:
         attn_metadata = get_forward_context().attn_metadata
@@ -141,7 +158,11 @@ class Inkling2DraftSelfAttention(nn.Module):
     def forward(
         self, positions: torch.Tensor, x: torch.Tensor, cos_sin_cache: torch.Tensor
     ) -> torch.Tensor:
-        qkv = linear(x, self.qkv_proj.weight)
+        qkv = (
+            self._q_qkv.apply(x)
+            if self._q_qkv is not None
+            else linear(x, self.qkv_proj.weight)
+        )
         qk_norm_rope_(
             qkv,
             positions,
@@ -192,7 +213,11 @@ class Inkling2DraftSelfAttention(nn.Module):
                 window=self.window,
                 num_splits=num_splits,
             )
-        return linear(out, self.o_proj.weight)
+        return (
+            self._q_o.apply(out)
+            if self._q_o is not None
+            else linear(out, self.o_proj.weight)
+        )
 
     def store_context_kv(
         self,
@@ -201,9 +226,12 @@ class Inkling2DraftSelfAttention(nn.Module):
         cos_sin_cache: torch.Tensor,
         slot_mapping: torch.Tensor | None,
     ) -> None:
-        k, v = linear(context, self.kv_proj_ctx.weight).split(
-            [self.kv_size, self.kv_size], -1
+        kv = (
+            self._q_kv_ctx.apply(context)
+            if self._q_kv_ctx is not None
+            else linear(context, self.kv_proj_ctx.weight)
         )
+        k, v = kv.split([self.kv_size, self.kv_size], -1)
         k = self.k_norm_ctx(k.reshape(-1, self.head_dim))
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         rope_(k, positions, cos_sin_cache)
@@ -228,10 +256,21 @@ class Inkling2DraftMLP(nn.Module):
             bias=False,
             prefix=f"{prefix}.down_proj",
         )
+        self._q_gate_up: QuantizedDraftWeight | None = None
+        self._q_down: QuantizedDraftWeight | None = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = silu_and_mul(linear(x, self.gate_up_proj.weight))
-        return linear(x, self.down_proj.weight)
+        gu = (
+            self._q_gate_up.apply(x)
+            if self._q_gate_up is not None
+            else linear(x, self.gate_up_proj.weight)
+        )
+        x = silu_and_mul(gu)
+        return (
+            self._q_down.apply(x)
+            if self._q_down is not None
+            else linear(x, self.down_proj.weight)
+        )
 
 
 class Inkling2DraftLayer(nn.Module):
@@ -291,6 +330,7 @@ class Inkling2MarkovHead(nn.Module):
         self.fold_weight: torch.Tensor | None = None
         self.fold_bias: torch.Tensor | None = None
         self.rnn_bias: torch.Tensor | None = None
+        self._q_fold: QuantizedDraftWeight | None = None
 
     @torch.no_grad()
     def fold(self, lm_head_weight: torch.Tensor) -> None:
@@ -324,11 +364,14 @@ class Inkling2MarkovHead(nn.Module):
         self, state: torch.Tensor, prev_tokens: torch.Tensor, context: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Advance the recurrence and compute its contribution to the logits."""
-        assert self.fold_weight is not None and self.fold_bias is not None
+        assert self.fold_bias is not None
         inputs = torch.cat([state, self.markov_w1(prev_tokens)], dim=-1)
         weight = self.rnn_proj.weight[:, : 2 * self.markov_rank]
         raw = torch.addmm(context, inputs, weight.T, out_dtype=torch.float32)
         state, latent = markov_gate(raw, state)
+        if self._q_fold is not None:
+            return state, self._q_fold.apply(latent, self.fold_bias)
+        assert self.fold_weight is not None
         return state, torch.addmm(self.fold_bias, latent, self.fold_weight.T)
 
 
@@ -428,6 +471,60 @@ class Inkling2DSparkModel(nn.Module):
             config, vllm_config.model_config.max_model_len, f"{prefix}model"
         )
         self.lm_head: nn.Module | None = None
+        self._q_lm_head: QuantizedDraftWeight | None = None
+        self._layers_quantized: bool = False
+
+    @torch.no_grad()
+    def _quantize_drafter_weights(self) -> None:
+        if not _DRAFT_QUANT:
+            return
+        if _DRAFT_QUANT == "w4":
+            lm_scheme, lay_scheme, fold_scheme = "w4", "w4", "w4"
+        elif _DRAFT_QUANT == "w8":
+            lm_scheme, lay_scheme, fold_scheme = "w8", "w8", "w8"
+        elif _DRAFT_QUANT == "w8lm_w4":
+            lm_scheme, lay_scheme, fold_scheme = "w8", "w4", "w4"
+        else:
+            raise ValueError(f"Unsupported INK2_DRAFT_QUANT={_DRAFT_QUANT!r}")
+        assert self.lm_head is not None
+        head = self.model.markov_head
+        self._q_lm_head = QuantizedDraftWeight.from_bf16(
+            self.lm_head.weight, lm_scheme
+        )
+        if head.fold_weight is not None:
+            head._q_fold = QuantizedDraftWeight.from_bf16(
+                head.fold_weight,
+                fold_scheme,
+                enable_k256_gemv=_DRAFT_FOLD_GEMV,
+            )
+            head.fold_weight = None
+        if not self._layers_quantized:
+            for layer in self.model.layers:
+                for owner, attr, mod in (
+                    (layer.self_attn, "_q_qkv", layer.self_attn.qkv_proj),
+                    (layer.self_attn, "_q_kv_ctx", layer.self_attn.kv_proj_ctx),
+                    (layer.self_attn, "_q_o", layer.self_attn.o_proj),
+                    (layer.mlp, "_q_gate_up", layer.mlp.gate_up_proj),
+                    (layer.mlp, "_q_down", layer.mlp.down_proj),
+                ):
+                    w = mod.weight
+                    setattr(
+                        owner,
+                        attr,
+                        QuantizedDraftWeight.from_bf16(w, lay_scheme),
+                    )
+                    mod.weight = nn.Parameter(
+                        torch.empty(0, dtype=w.dtype, device=w.device),
+                        requires_grad=False,
+                    )
+            self._layers_quantized = True
+        if self.lm_head.weight.is_xpu:
+            torch.xpu.empty_cache()
+        logger.info(
+            "Quantized Inkling2 DSpark drafter weights (INK2_DRAFT_QUANT=%s, fold_gemv=%s)",
+            _DRAFT_QUANT,
+            _DRAFT_FOLD_GEMV,
+        )
 
     @torch.no_grad()
     def attach_target(self, target_model: nn.Module) -> None:
@@ -453,6 +550,7 @@ class Inkling2DSparkModel(nn.Module):
         self.model.fuse_alpha.copy_(
             torch.softmax(self.model.fuse_weight.float(), dim=-1)
         )
+        self._quantize_drafter_weights()
 
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         return [layer.self_attn.attn.layer_name for layer in self.model.layers]
@@ -490,6 +588,8 @@ class Inkling2DSparkModel(nn.Module):
 
     def compute_base_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Compute the draft's BF16 base logits."""
+        if self._q_lm_head is not None:
+            return self._q_lm_head.apply(hidden_states)
         assert self.lm_head is not None
         return linear(hidden_states, self.lm_head.weight)
 
