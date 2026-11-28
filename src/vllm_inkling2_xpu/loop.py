@@ -26,7 +26,12 @@ from .model import (
 )
 from .ops.attn_res import attn_res
 from .ops.linear import linear_k_groups
-from .ops.loop import blend_rms_norm, pair_rms_norm
+from .ops.loop import (
+    _FUSED_LOOP_BLEND,
+    blend_rms_norm,
+    fused_up_blend_rms_norm,
+    pair_rms_norm,
+)
 
 LOOP_STREAMS = ("attn", "k", "v", "mlp")
 
@@ -119,6 +124,17 @@ class Inkling2LoopDecoderLayer(Inkling2DecoderLayer):
         with its row of `norm_weight` `(S, D)`: bf16 `(S, T, D)`."""
         pair = pair_rms_norm(dest, message)
         hidden = torch.bmm(pair, self.controller_down[streams].transpose(1, 2))
+        if (
+            _FUSED_LOOP_BLEND >= 2
+            and 0 < message.shape[1] <= 32
+            and (hidden.shape[2] & (hidden.shape[2] - 1)) == 0
+            and hidden.is_contiguous()
+        ):
+            w_gf = self.controller_gain_forget[streams]
+            if w_gf.is_contiguous():
+                return fused_up_blend_rms_norm(
+                    dest, message, hidden, w_gf, norm_weight, norm_eps
+                )
         gain_forget = torch.bmm(
             hidden,
             self.controller_gain_forget[streams].transpose(1, 2),

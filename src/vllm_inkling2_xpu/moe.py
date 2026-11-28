@@ -20,6 +20,8 @@ from .ops.moe import packed_experts, validate_config
 from .ops.moe_packed import repack_nvfp4_split_half
 from .ops.moe_router import select_experts
 
+_SYCL_ROUTER_SORT = os.environ.get("INK2_SYCL_ROUTER_SORT", "0") == "1"
+
 QuantFormat = Literal["nvfp4", "mxfp8"]
 
 
@@ -139,6 +141,7 @@ class Inkling2Experts(nn.Module):
         self,
         x: torch.Tensor,
         routing: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None],
+        presorted: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Run packed projections and combine the selected experts' outputs."""
         ids, weights, is_padding = routing
@@ -158,6 +161,7 @@ class Inkling2Experts(nn.Module):
                 self.num_experts,
                 self.gate_cap,
                 self.up_cap,
+                presorted=presorted,
             )
         return packed_experts(
             x,
@@ -211,11 +215,30 @@ class Inkling2MoE(nn.Module):
         if torch.compiler.is_compiling():
             raise NotImplementedError("Inkling2 XPU MoE does not support torch.compile")
         x = x.contiguous()
-        ids, weights = self._select_experts(x)
-        capture_fn = self.routing_captures[pass_idx].capture_fn
-        if capture_fn is not None:
-            capture_fn(ids)
         is_padding = None
         if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
             is_padding = get_forward_context().is_padding
-        return self.experts(x, (ids, weights, is_padding))
+        presorted = None
+        if (
+            _SYCL_ROUTER_SORT
+            and getattr(self.experts, "cutlass", False)
+            and 0 < x.shape[0] <= 32
+            and x.dtype == torch.bfloat16
+            and self.gate.weight.shape[0] == 128
+            and self.gate.topk == 8
+        ):
+            from .ops import _inkling_nvfp4_xe2 as nvfp4_ext
+
+            logits = torch.mm(x, self.gate.weight.t(), out_dtype=torch.float32)
+            ids, weights, counts, order, inv_order, atomic2 = (
+                nvfp4_ext.moe_router_sort_small(
+                    logits, self.gate.bias, is_padding, self.gate.route_scale
+                )
+            )
+            presorted = (counts, order, inv_order, atomic2)
+        else:
+            ids, weights = self._select_experts(x)
+        capture_fn = self.routing_captures[pass_idx].capture_fn
+        if capture_fn is not None:
+            capture_fn(ids)
+        return self.experts(x, (ids, weights, is_padding), presorted=presorted)

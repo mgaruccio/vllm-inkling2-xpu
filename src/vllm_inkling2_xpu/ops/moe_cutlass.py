@@ -78,6 +78,7 @@ def cutlass_experts(
     num_experts: int,
     gate_cap: float,
     up_cap: float,
+    presorted: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Graph-capture-safe CUTLASS Xe2 grouped-GEMM forward for NVFP4 and MXFP8."""
     tokens, hidden = x.shape
@@ -85,7 +86,10 @@ def cutlass_experts(
         return torch.empty_like(x)
     routes, topk = ids.numel(), ids.shape[1]
 
-    if routes <= 256 or _PREFILL_SYCL_SORT:
+    if presorted is not None:
+        counts, order, inv_order, atomic2 = presorted
+        atm0, atm1 = atomic2[0:1], atomic2[1:2]
+    elif routes <= 256 or _PREFILL_SYCL_SORT:
         counts, order, inv_order, atomic2 = nvfp4_ext.moe_route_sort(
             ids.to(torch.int32).contiguous(), is_padding, num_experts
         )

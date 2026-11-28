@@ -602,6 +602,8 @@ torch::Tensor fused_swiglu_interleaved_vec(
 
 }  // namespace InklingNVFP4
 
+#include "xe2_verify_kernels.hpp"
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("nvfp4_grouped_gemm_xe2", &InklingNVFP4::nvfp4_grouped_gemm_xe2,
         py::arg("ptr_A"), py::arg("ptr_B"), py::arg("ptr_scales"),
@@ -615,4 +617,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Fused SYCL softcapped SwiGLU for interleaved gate/up pairs");
   m.def("fused_swiglu_interleaved_vec", &InklingNVFP4::fused_swiglu_interleaved_vec,
         "Vectorized 8-pair/item SYCL softcapped SwiGLU for interleaved gate/up pairs");
+  m.def("fa2_verify_prefix_xe2", &InklingNVFP4::fa2_verify_prefix_xe2,
+        "High-bandwidth CUTLASS Xe2 DPAS FP8 verify prefix attention (q16/q24/q32)");
+  m.def("moe_router_sort_small", &InklingNVFP4::moe_router_sort_small,
+        "Fused single-workgroup SYCL MoE router + SLM counting sort (M<=32, E=128, topk=8)");
+  m.def("moe_gemv_router_sort_small", &InklingNVFP4::moe_gemv_router_sort_small,
+        "Fused BF16->FP32 router GEMV + top-8 + logsigmoid/softmax + SLM counting sort (M<=32, E=128)");
 }

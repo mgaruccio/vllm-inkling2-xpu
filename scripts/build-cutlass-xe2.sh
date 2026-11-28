@@ -35,8 +35,8 @@ icpx -fsycl -fsycl-targets=spir64_gen -Xs "-device $AOT_TARGET -options -ze-opt-
   -DCUTLASS_ENABLE_SYCL -DSYCL_INTEL_TARGET -DCUTLASS_VERSIONS_GENERATED \
   -DTORCH_EXTENSION_NAME=_inkling_nvfp4_xe2 -D_GLIBCXX_USE_CXX11_ABI="$ABI" \
   -I"$PY_INC" -I"$TORCH_DIR/include" -I"$TORCH_DIR/include/torch/csrc/api/include" \
-  -I"$SYCL_TLA_DIR/include" -I"$SYCL_TLA_DIR/tools/util/include" \
-  -I"$VXK" -I"$VXK/csrc" -I"$VXK/csrc/xpu/cutlass_kernels" \
+  -I"$SYCL_TLA_DIR/include" -I"$SYCL_TLA_DIR/tools/util/include" -I"$SYCL_TLA_DIR/applications" \
+  -I"$VXK" -I"$VXK/csrc" -I"$VXK/csrc/xpu/cutlass_kernels" -I"$VXK/csrc/xpu/attn/xe_2" \
   "$here/csrc/nvfp4_xe2_ext.cpp" \
   -L"$TORCH_DIR/lib" -Wl,-rpath,"$TORCH_DIR/lib" -ltorch -ltorch_cpu -ltorch_python -lc10 -lc10_xpu -ltorch_xpu \
   -o "$OUT"
