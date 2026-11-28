@@ -278,6 +278,26 @@ PYTHON=/path/to/venv/bin/python SYCL_TLA_DIR=/path/to/sycl-tla \
 
 **Not compatible with:** kernel-format weight reloads.
 
+### Optional: Lossless Track 1 C1 & Long-Context Kernels (`2026-11-28`)
+
+All Track 1 optimizations below keep the target model weights and rejection-sampling distribution strictly lossless and are opt-in (default-off) behind environment variables. The SYCL/CUTLASS kernels (`INK2_VERIFY_ATTN_FA2`, `INK2_SYCL_ROUTER_SORT`, `INK2_PREFILL_SYCL_SORT`, `INK2_VEC_SWIGLU`) are compiled into the same `_inkling_nvfp4_xe2` extension via `scripts/build-cutlass-xe2.sh`.
+
+| Environment Flag | Component | What It Does |
+|---|---|---|
+| `INK2_FUSED_PREFIX_MERGE=1`, `INK2_FUSED_PREFIX_KV_GATHER=1`, `INK2_PREFILL_SYCL_SORT=1`, `INK2_VEC_SWIGLU=1` | Cold prefill | Fused FP8 prefix KV gather + FP32 LSE merge, SYCL route counting sort for `routes > 256`, and vectorized 8-pair SwiGLU (`−9.5%` to `−15.4%` cold TTFT at 120K–375K). |
+| `INK2_DRAFT_QUANT=w4`, `INK2_DRAFT_FOLD_GEMV=1`, `INK2_DRAFT_FUSED_NORM=1` | Lossless DSpark drafter | Group-32 INT4 drafter-only weights (`lm_head` copy, 3 draft layers, `fold_weight`; target `lm_head` untouched), coalesced Triton W4-g32 `fold_weight` GEMV (`~522 GB/s`), and fused Triton drafter RMSNorm. |
+| `INK2_VERIFY_ATTN_FA2=1`, `INK2_VERIFY_ATTN_VARIANT=1` | Xe2 verify attention | Single-pass `q32_4x1` CUTLASS Xe2 DPAS FP8 prefix verify kernel (`0 B` SLM, FP32 `ElementO`, custom `FastVerifyEpilogue`) paired with bit-exact `k_prefix==0` relative-bias tail & combine (`415–441 GB/s`, `2.05–2.26×` isolated speedup). |
+| `INK2_SYCL_ROUTER_SORT=1`, `INK2_FUSED_CONV_MIX=1`, `INK2_FUSED_LOOP_BLEND=1` | Fused non-GEMM C1 | Single-WG SYCL MoE router + SLM counting sort (`M<=32`), fused row-resident `short_conv + attn_res` (`Q=1/3`, eliminates 96 launches/step), and split-`2048+256` loop blend (`S > 1`). |
+| `INK2_DSPARK_EARLY_STOP=1` *(vLLM core patch)* | Speculator early stop | Stops sequential DSpark Markov steps at the schedule's `active_k` (e.g. `[[1,2,6],[3,32,3]]`); patch saved in `b70-inference/patches/vllm-inkling2-dspark-early-stop.patch`. |
+
+In a paired development comparison on one Arc Pro B70 (`275 W`, 409K/C32, FP8 KV, `--no-enable-prefix-caching` for the cold §7 sweep; [full report and raw artifacts](https://github.com/mgaruccio/b70-inference/tree/main/results/20261128-inkling2-c1-final)):
+
+- **Chat C1 short (`d=0`):** `109.2 → 125.1 tok/s` (**+14.6%**, step latency `30.30 → 26.04 ms`)
+- **Chat C1 `+30K`:** `92.4 → 106.3 tok/s` (**+15.0%**, step latency `33.69 → 28.14 ms`)
+- **Cold 8-point long-context sweep (`512`–`375K`, 6 measured runs/point):** decode **+18.6%** at `512` (`144.6 → 171.5`), **+25.1%** at `64K` (`123.1 → 154.0`), **+52.0%** at `120K` (`82.8 → 125.8`), **+47.5%** at `160K` (`79.8 → 117.8`), **+57.2%** at `375K` (`55.6 → 87.5 tok/s`); cold TTFT **−7.1%** to **−15.4%** (`214.0 → 181.0 s` at 375K).
+- **Concurrency (`vllm bench serve` `C=4/8/16/32`):** **+10.0% / +7.7% / +5.1% / +2.1%**; Chat `C=8/32` **+4.6% / +1.0%**.
+- **Retrieval & capacity:** 207K and 388K 3-code needle gates **PASS** (`84.6` / `70.7 tok/s`), 408,744-token near-limit live request completed in **`208.45 s`** (`0` preemptions), KV capacity **`410,308` tokens** (`8.20 GiB`, `1.00×` at 409K).
+
 ## Numerical parity
 
 Compared against an independent reference: Hugging Face Transformers Inkling 2 on
