@@ -199,6 +199,8 @@ Other results:
 
 A three-segment schedule, `[[1,2,7],[3,12,4],[13,32,3]]`, captures one more set of decode graphs. It fell 40 tokens short of one 409,000-token request at utilization 0.98. Drop the key to verify all 7 drafts at every batch size.
 
+For faster single-stream serving on this same 409K/C32 setup, see the [optional Track 1 recipe](#optional-track-1-recipe-for-single-stream-and-long-context). The command above remains the baseline and fallback.
+
 ### Optional: FP8 KV and hybrid XPU flash prefill
 
 Use `--kv-cache-dtype fp8` (E4M3) to reduce KV memory. Set
@@ -278,25 +280,54 @@ PYTHON=/path/to/venv/bin/python SYCL_TLA_DIR=/path/to/sycl-tla \
 
 **Not compatible with:** kernel-format weight reloads.
 
-### Optional: Lossless Track 1 C1 & Long-Context Kernels (`2026-11-28`)
+### Optional: Track 1 recipe for single-stream and long context
 
-All Track 1 optimizations below keep the target model weights and rejection-sampling distribution strictly lossless and are opt-in (default-off) behind environment variables. The SYCL/CUTLASS kernels (`INK2_VERIFY_ATTN_FA2`, `INK2_SYCL_ROUTER_SORT`, `INK2_PREFILL_SYCL_SORT`, `INK2_VEC_SWIGLU`) are compiled into the same `_inkling_nvfp4_xe2` extension via `scripts/build-cutlass-xe2.sh`.
+This opt-in variant of the [409K text-only setup](#optional-409k-text-only-serving-with-dspark-and-sparse-conv-history) keeps the checkpoint's target weights and its FP8 attention KV configuration. W4 quantization applies to the DSpark drafter only; the target still verifies proposals with rejection sampling. **This is not a bit-for-bit replay guarantee:** the final comparison matched 6 of 8 greedy exact-output checks against the old recipe.
 
-| Environment Flag | Component | What It Does |
-|---|---|---|
-| `INK2_FUSED_PREFIX_MERGE=1`, `INK2_FUSED_PREFIX_KV_GATHER=1`, `INK2_PREFILL_SYCL_SORT=1`, `INK2_VEC_SWIGLU=1` | Cold prefill | Fused FP8 prefix KV gather + FP32 LSE merge, SYCL route counting sort for `routes > 256`, and vectorized 8-pair SwiGLU (`−9.5%` to `−15.4%` cold TTFT at 120K–375K). |
-| `INK2_DRAFT_QUANT=w4`, `INK2_DRAFT_FOLD_GEMV=1`, `INK2_DRAFT_FUSED_NORM=1` | Lossless DSpark drafter | Group-32 INT4 drafter-only weights (`lm_head` copy, 3 draft layers, `fold_weight`; target `lm_head` untouched), coalesced Triton W4-g32 `fold_weight` GEMV (`~522 GB/s`), and fused Triton drafter RMSNorm. |
-| `INK2_VERIFY_ATTN_FA2=1`, `INK2_VERIFY_ATTN_VARIANT=1` | Xe2 verify attention | Single-pass `q32_4x1` CUTLASS Xe2 DPAS FP8 prefix verify kernel (`0 B` SLM, FP32 `ElementO`, custom `FastVerifyEpilogue`) paired with bit-exact `k_prefix==0` relative-bias tail & combine (`415–441 GB/s`, `2.05–2.26×` isolated speedup). |
-| `INK2_SYCL_ROUTER_SORT=1`, `INK2_FUSED_CONV_MIX=1`, `INK2_FUSED_LOOP_BLEND=1` | Fused non-GEMM C1 | Single-WG SYCL MoE router + SLM counting sort (`M<=32`), fused row-resident `short_conv + attn_res` (`Q=1/3`, eliminates 96 launches/step), and split-`2048+256` loop blend (`S > 1`). |
-| `INK2_DSPARK_EARLY_STOP=1` *(vLLM core patch)* | Speculator early stop | Stops sequential DSpark Markov steps at the schedule's `active_k` (e.g. `[[1,2,6],[3,32,3]]`); patch saved in `b70-inference/patches/vllm-inkling2-dspark-early-stop.patch`. |
+**Install the pinned builds.** For this variant, use the vLLM source tree below **instead of** cherry-picking #69444 as in the baseline. This pin already contains sparse conv history, the FP32 head change, and the opt-in DSpark early-stop patch. Install it using the [vLLM XPU source-install instructions](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/#intel-xpu).
 
-In a paired development comparison on one Arc Pro B70 (`275 W`, 409K/C32, FP8 KV, `--no-enable-prefix-caching` for the cold §7 sweep; [full report and raw artifacts](https://github.com/mgaruccio/b70-inference/tree/main/results/20261128-inkling2-c1-final)):
+```bash
+git clone --branch c1-opt/dspark-early-stop https://github.com/mgaruccio/vllm.git vllm-track1
+git -C vllm-track1 checkout --detach d16280ff18c243b73323a361cefab6a5f7164e74
+```
 
-- **Chat C1 short (`d=0`):** `109.2 → 125.1 tok/s` (**+14.6%**, step latency `30.30 → 26.04 ms`)
-- **Chat C1 `+30K`:** `92.4 → 106.3 tok/s` (**+15.0%**, step latency `33.69 → 28.14 ms`)
-- **Cold 8-point long-context sweep (`512`–`375K`, 6 measured runs/point):** decode **+18.6%** at `512` (`144.6 → 171.5`), **+25.1%** at `64K` (`123.1 → 154.0`), **+52.0%** at `120K` (`82.8 → 125.8`), **+47.5%** at `160K` (`79.8 → 117.8`), **+57.2%** at `375K` (`55.6 → 87.5 tok/s`); cold TTFT **−7.1%** to **−15.4%** (`214.0 → 181.0 s` at 375K).
-- **Concurrency (`vllm bench serve` `C=4/8/16/32`):** **+10.0% / +7.7% / +5.1% / +2.1%**; Chat `C=8/32` **+4.6% / +1.0%**.
-- **Retrieval & capacity:** 207K and 388K 3-code needle gates **PASS** (`84.6` / `70.7 tok/s`), 408,744-token near-limit live request completed in **`208.45 s`** (`0` preemptions), KV capacity **`410,308` tokens** (`8.20 GiB`, `1.00×` at 409K).
+In the same XPU Python environment, install the pinned plugin and then [build its Xe2 extension](#optional-cutlass-xe2-expert-kernel-ink2_cutlass_moe1) from that checkout. Rebuild even if an older `_inkling_nvfp4_xe2` binary is already installed. The benchmark used PyTorch 2.15.0+xpu, Triton 3.9.0+xpu, `vllm-xpu-kernels` 0.1.17, and Intel compute-runtime 26.40.
+
+```bash
+git clone https://github.com/mgaruccio/vllm-inkling2-xpu.git
+cd vllm-inkling2-xpu
+git checkout --detach 26cf4460eb60d6f6d9e78db1a580c1aebf532d42
+python -m pip install --no-deps .
+```
+
+**Serve.** In a shell where oneAPI's `setvars.sh` has not been sourced, with the serving environment active:
+
+```bash
+INK2_SPARSE_CONV_HISTORY=1 INK2_CUTLASS_MOE=1 INK2_HYBRID_PREFIX_SDPA=1 \
+INK2_DSPARK_EARLY_STOP=1 \
+INK2_FUSED_PREFIX_MERGE=1 INK2_FUSED_PREFIX_KV_GATHER=1 INK2_PREFILL_SYCL_SORT=1 INK2_VEC_SWIGLU=1 \
+INK2_DRAFT_QUANT=w4 INK2_DRAFT_FOLD_GEMV=1 INK2_DRAFT_FUSED_NORM=1 \
+INK2_VERIFY_ATTN_FA2=1 INK2_VERIFY_ATTN_VARIANT=1 \
+INK2_SYCL_ROUTER_SORT=1 INK2_FUSED_CONV_MIX=1 INK2_FUSED_LOOP_BLEND=1 \
+  vllm serve thinkingmachines/Inkling-2-Mini --host 127.0.0.1 \
+  --revision ed40e7da625f594fc9c4990f5f66be24873c22d7 \
+  --language-model-only --dtype bfloat16 --kv-cache-dtype fp8 \
+  --max-model-len 409000 --max-num-seqs 32 --max-num-batched-tokens 2048 \
+  --block-size 64 --gpu-memory-utilization 0.98 \
+  --enable-prefix-caching --no-async-scheduling \
+  --reasoning-parser inkling --enable-auto-tool-choice --tool-call-parser inkling \
+  -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY \
+  --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","num_speculative_tokens_per_batch_size":[[1,2,6],[3,32,3]]}'
+```
+
+Keep `num_speculative_tokens` at 7. The schedule caps verification at 6 drafts with 1–2 running requests and 3 drafts with 3–32. The patched speculator skips the extra sequential draft steps. The other flags enable fused prefill and decode kernels, including the Xe2 FP8 prefix verifier. Check the KV capacity at startup: 409K is a per-request cap, not space for 32 full-length requests. Lower `--max-model-len` if the cache is too small on your host.
+
+**Development results.** [Compared with the previous 409K/C32 recipe](https://github.com/mgaruccio/b70-inference/tree/3a9702483e877eabb2eb5e21e6d3f76e769ee6ae/results/20261128-inkling2-c1-final) on one 32 GB Arc Pro B70 at 275 W. BetterBench was not run.
+
+- **Single-stream chat decode:** `109.2 → 125.1 tok/s` (**+14.6%**) on short prompts and `92.4 → 106.3 tok/s` (**+15.0%**) with 30K tokens of added context.
+- **Cold 375K prompt, prefix caching disabled:** median decode `55.64 → 87.45 tok/s` (**+57.2%**); median time to first token `213.96 → 180.97 s` (**15.4% lower**). Six measured requests per point, 128 output tokens each.
+- **Concurrency:** random `vllm bench serve` 512/128 output throughput rose **2.1–10.0%** at C4–C32 but fell **11.2%** at C2. Chat aggregate throughput rose **4.6%** at C8 and **1.0%** at C32.
+- **Retrieval and capacity:** exact three-code retrieval passed at 207K and 388K. One live 408,744-token prompt plus 128 output tokens completed in `208.45 s` with zero preemptions. This is a capacity check, not a long-context quality evaluation.
 
 ## Numerical parity
 
