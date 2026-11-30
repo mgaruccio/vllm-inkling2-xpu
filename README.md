@@ -8,12 +8,13 @@ Measured with the [409K text-only configuration](#optional-track-1-recipe-for-si
 
 | Workload | Result |
 |---|---:|
+| [BetterBench](results/20261130-betterbench/README.md) single-stream decode median (20 passes × 8 categories) | **124.5 tok/s** |
 | Short single-stream chat decode | **125.1 tok/s** |
 | Single-stream chat decode with +30K context | **106.3 tok/s** |
 | Decode after a cold 375K-token prompt | **87.45 tok/s** |
 | Time to first token, cold 375K-token prompt | **180.97 s** |
 
-These are development measurements, not BetterBench results. The cold sweep used six measured requests per point, 128 output tokens each, with prefix caching disabled. Greedy output is not guaranteed to match other configurations bit for bit. [Benchmark data and launch configs](https://github.com/mgaruccio/b70-inference/tree/3a9702483e877eabb2eb5e21e6d3f76e769ee6ae/results/20261128-inkling2-c1-final).
+The [cold sweep](https://github.com/mgaruccio/b70-inference/tree/3a9702483e877eabb2eb5e21e6d3f76e769ee6ae/results/20261128-inkling2-c1-final) used six measured requests per point, 128 output tokens each, with prefix caching disabled. The [repeat checks](results/20261130-betterbench/README.md#checks-outside-betterbench) found a slowdown on synthetic two-request traffic and confirmed that greedy output is not bit-exact across configurations.
 
 ## Choose a configuration
 
