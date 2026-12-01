@@ -16,6 +16,8 @@ Measured with the [409K text-only configuration](#optional-track-1-recipe-for-si
 
 The [cold sweep](https://github.com/mgaruccio/b70-inference/tree/3a9702483e877eabb2eb5e21e6d3f76e769ee6ae/results/20261128-inkling2-c1-final) used six measured requests per point, 128 output tokens each, with prefix caching disabled. The [repeat checks](results/20261130-betterbench/README.md#checks-outside-betterbench) found a slowdown on synthetic two-request traffic and confirmed that greedy output is not bit-exact across configurations.
 
+**Answer quality:** No benchmark score fell in the [752-case paired evaluation](results/20261201-paired-quality/README.md) covering GSM8K, IFEval, HumanEval+, and MBPP+. Track 1 also passed all six retrieval cases (up to 208K input tokens) and all four tool-call round trips.
+
 ## Choose a configuration
 
 - **[Quick start](#quick-start):** use a compatible vLLM XPU install, without core patches or a native extension. Use this for a smoke test or image inputs.
