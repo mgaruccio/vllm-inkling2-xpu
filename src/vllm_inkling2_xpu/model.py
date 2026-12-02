@@ -34,6 +34,7 @@ from vllm.model_executor.models.interfaces import (
 from vllm.model_executor.models.utils import _merge_multimodal_embeddings
 from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from vllm.models.inkling2.configs import Inkling2MMConfig, Inkling2ModelConfig
@@ -357,6 +358,11 @@ class Inkling2ForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsEa
                 "Inkling2 XPU requires tensor_parallel_size=1 and "
                 "expert parallelism disabled"
             )
+        # Set this in the model worker, before any execution or graph capture.
+        # Shape-dependent XPU oneDNN matmuls can otherwise vary on warm prefills
+        # (#5). The opt-out leaves any caller-configured setting alone.
+        if current_platform.is_xpu() and os.environ.get("INK2_DETERMINISTIC_ONEDNN") != "0":
+            torch.backends.mkldnn.deterministic = True
         mm_config = vllm_config.model_config.multimodal_config
         self.config = config
         self.text_config = text_config = config.text_config
